@@ -1,0 +1,815 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>YouTube Course Tracker with Treasure Roadmap + To-Do</title>
+
+<!-- Firebase v9 Modular -->
+<script type="module">
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/9.22.2/firebase-app.js";
+  import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged }
+    from "https://www.gstatic.com/firebasejs/9.22.2/firebase-auth.js";
+  import { getFirestore, doc, getDoc, setDoc }
+    from "https://www.gstatic.com/firebasejs/9.22.2/firebase-firestore.js";
+
+  // ---------------- CONFIG - REPLACE THESE WITH YOUR VALUES ----------------
+  const firebaseConfig = {
+  apiKey: "put your API key here",
+  authDomain: "",
+  projectId: "",
+  storageBucket: "",
+  messagingSenderId: "",
+  appId: "",
+  measurementId: ""
+};
+  const API_KEY = "put your YouTube API key here"; // <<-- 
+  // -----------------------------------------------------------------------
+
+  // Init Firebase
+  const app = initializeApp(firebaseConfig);
+  const auth = getAuth(app);
+  const db = getFirestore(app);
+  const provider = new GoogleAuthProvider();
+
+  // ---------------- State ----------------
+  let playlists = [];
+  let roadmaps = [];
+  let currentUser = null;
+  let currentPlaylist = null;
+  let currentRoadmap = null;
+  let todos = [];
+
+  // ---------------- Auth ----------------
+  window.googleLogin = async function() {
+    try {
+      const result = await signInWithPopup(auth, provider);
+      currentUser = result.user;
+      await loadUserData();
+      showApp();
+    } catch (err) {
+      document.getElementById("loginMsg").innerText = err.message;
+      document.getElementById("loginMsg").style.display = "block";
+    }
+  };
+
+  window.logout = async function() {
+    await signOut(auth);
+    currentUser = null;
+    document.getElementById("loginPage").style.display = "flex";
+    document.querySelector("header").style.display = "none";
+    document.getElementById("home").style.display = "none";
+    document.getElementById("roadmapPage").style.display = "none";
+    document.getElementById("course").style.display = "none";
+  };
+
+  onAuthStateChanged(auth, async (user) => {
+    if (user) {
+      currentUser = user;
+      await loadUserData();
+      showApp();
+    } else {
+      document.getElementById("loginPage").style.display = "flex";
+      document.querySelector("header").style.display = "none";
+      document.getElementById("home").style.display = "none";
+    }
+  });
+
+  // ---------------- Firestore ----------------
+  async function loadUserData() {
+    if (!currentUser) return;
+    const ref = doc(db, "users", currentUser.uid);
+    const snapshot = await getDoc(ref);
+    if (snapshot.exists()) {
+      playlists = snapshot.data().playlists || [];
+      roadmaps = snapshot.data().roadmaps || [];
+      todos = snapshot.data().todos || [];
+    } else {
+      playlists = [];
+      roadmaps = [];
+      todos = [];
+    }
+    renderHome();
+    renderTodos();
+  }
+
+  async function saveUserData() {
+    if (!currentUser) return;
+    await setDoc(doc(db, "users", currentUser.uid), {
+      playlists: playlists,
+      roadmaps: roadmaps,
+      todos: todos
+    }, { merge: true });
+  }
+
+  // ---------------- UI ----------------
+  function showApp() {
+    document.getElementById("loginPage").style.display = "none";
+    document.querySelector("header").style.display = "block";
+    document.getElementById("home").style.display = "block";
+    renderHome();
+  }
+
+  // Helper: escape html
+  function escapeHtml(s){ return (s||"").replace(/[&<>"']/g, c=>({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' })[c]); }
+
+  // ---------------- Render Home ----------------
+  window.renderHome = function() {
+    // Playlists & Videos
+    const playlistCards = document.getElementById("playlistCards");
+    playlistCards.innerHTML = "";
+    playlists.forEach((p, idx) => {
+      let card = document.createElement("div");
+      card.className = "card";
+      // unify fields: p.title, p.channel, p.thumbnail, p.videos (array), p.completed array
+      card.innerHTML = `
+        <button class="remove-btn" onclick="removePlaylist(event,${idx})">Remove</button>
+        <img src="${p.thumbnail || ''}" alt="thumb">
+        <div class="card-content">
+          <h3>${escapeHtml(p.title || 'Untitled')}</h3>
+          <p>${escapeHtml(p.channel || '')}</p>
+          <div class="progress-bar"><div class="progress" style="width:${calcProgress(p)}%"></div></div>
+          <div class="progress-text">${(p.completed?.length || 0)}/${(p.videos?.length || (p.videoId?1:0))} completed</div>
+        </div>`;
+      card.onclick = () => openCourse(idx);
+      playlistCards.appendChild(card);
+    });
+
+    // Roadmaps
+    const roadmapCards = document.getElementById("roadmapCards");
+    roadmapCards.innerHTML = "";
+    roadmaps.forEach((r,idx) => {
+      let total = r.playlistOrder.length || 1;
+      let done = r.completed.length || 0;
+      let percent = total? (done/total)*100 : 0;
+      let card = document.createElement("div");
+      card.className = "card roadmap";
+      card.innerHTML = `
+        <button class="remove-btn" onclick="removeRoadmap(event,${idx})">Remove</button>
+        <div class="card-header"><i>🗺️</i> ${escapeHtml(r.title)}</div>
+        <div class="card-content">
+          <div class="progress-bar"><div class="progress" style="width:${percent}%"></div></div>
+          <div class="progress-text">${done}/${total} playlists completed</div>
+        </div>`;
+      card.onclick = () => openRoadmap(idx);
+      roadmapCards.appendChild(card);
+    });
+  };
+
+  // ---------------- Helpers ----------------
+  function calcProgress(p) {
+    const total = p.videos?.length || (p.videoId?1:0);
+    const done = p.completed?.length || 0;
+    return total ? (done/total)*100 : 0;
+  }
+
+  // ---------------- Add Playlist OR Single Video ----------------
+  // Uses the input field with id="playlistUrl"
+  window.addPlaylist = async function(e) {
+    if (e && e.preventDefault) e.preventDefault();
+
+    let input = document.getElementById("playlistUrl").value.trim();
+    if (!input) return alert("Please enter a playlist URL/ID or a video URL/ID");
+    document.getElementById("playlistUrl").value = "";
+
+    // Detect playlist or video id
+    let playlistId = null;
+    let videoId = null;
+
+    // Accept full URLs or plain IDs
+    try {
+      if (input.includes("youtube.com") || input.includes("youtu.be")) {
+        // try parse
+        const url = new URL(input.startsWith("http") ? input : "https://"+input);
+        if (url.searchParams.get("list")) {
+          playlistId = url.searchParams.get("list");
+        } else if (url.searchParams.get("v")) {
+          videoId = url.searchParams.get("v");
+        } else if (url.hostname.includes("youtu.be")) {
+          videoId = url.pathname.substring(1);
+        }
+      } else {
+        // not a URL: decide by length heuristic (video ids are 11 chars, playlists longer)
+        if (input.length <= 12) videoId = input;
+        else playlistId = input;
+      }
+    } catch (err) {
+      // fallback heuristic
+      if (input.includes("list=")) {
+        const m = input.match(/list=([a-zA-Z0-9_-]+)/);
+        if (m) playlistId = m[1];
+      } else {
+        if (input.length <= 12) videoId = input; else playlistId = input;
+      }
+    }
+
+    if (playlistId) {
+      // Fetch playlist details + videos
+      try {
+        const details = await fetchPlaylistDetails(playlistId);
+        if (!details) return alert("Playlist not found");
+        const videos = await fetchPlaylistVideos(playlistId);
+        playlists.push({
+          id: playlistId,
+          title: details.title,
+          channel: details.channel,
+          thumbnail: details.thumbnail,
+          videos: videos,
+          completed: []
+        });
+        await saveUserData();
+        renderHome();
+      } catch (err) {
+        console.error(err);
+        alert("Failed to add playlist.");
+      }
+    } else if (videoId) {
+      // Fetch single video details and add as a 1-item playlist-like entry
+      try {
+        const res = await fetch(`https://www.googleapis.com/youtube/v3/videos?part=snippet&id=${videoId}&key=${API_KEY}`);
+        const data = await res.json();
+        if (!data.items || !data.items.length) return alert("Video not found");
+        const sn = data.items[0].snippet;
+        playlists.push({
+          id: "video_" + videoId,
+          title: sn.title,
+          channel: sn.channelTitle,
+          thumbnail: sn.thumbnails?.medium?.url || sn.thumbnails?.default?.url || "",
+          videos: [{ videoId: videoId, title: sn.title }],
+          completed: []
+        });
+        await saveUserData();
+        renderHome();
+      } catch (err) {
+        console.error(err);
+        alert("Failed to fetch video details.");
+      }
+    } else {
+      alert("Couldn't detect playlist or video ID. Try a full YouTube URL or an ID.");
+    }
+  };
+
+  async function fetchPlaylistDetails(id) {
+    const res = await fetch(`https://www.googleapis.com/youtube/v3/playlists?part=snippet&id=${id}&key=${API_KEY}`);
+    const data = await res.json();
+    if (!data.items || !data.items.length) return null;
+    const sn = data.items[0].snippet;
+    return { title: sn.title, channel: sn.channelTitle, thumbnail: sn.thumbnails?.medium?.url || "" };
+  }
+
+  async function fetchPlaylistVideos(id,pageToken="") {
+    const res = await fetch(`https://www.googleapis.com/youtube/v3/playlistItems?part=snippet&maxResults=50&playlistId=${id}&key=${API_KEY}&pageToken=${pageToken}`);
+    const data = await res.json();
+    if (!data.items) return [];
+    const vids = data.items.map(i => i.snippet.resourceId?.videoId ? { videoId: i.snippet.resourceId.videoId, title: i.snippet.title } : null).filter(Boolean);
+    if (data.nextPageToken) {
+      const more = await fetchPlaylistVideos(id, data.nextPageToken);
+      return vids.concat(more);
+    }
+    return vids;
+  }
+
+  // ---------------- Remove Playlist (fixed to use removedId) ----------------
+  window.removePlaylist = async function(e, idx) {
+    e.stopPropagation();
+    const removedId = playlists[idx]?.id;
+    playlists.splice(idx, 1);
+    // Also remove from any roadmaps' playlistOrder and completed
+    roadmaps.forEach(r => {
+      r.playlistOrder = r.playlistOrder.filter(id => id !== removedId);
+      r.completed = r.completed.filter(id => id !== removedId);
+    });
+    await saveUserData();
+    renderHome();
+  };
+
+  window.removeRoadmap = async function(e,idx) {
+    e.stopPropagation();
+    roadmaps.splice(idx,1);
+    await saveUserData();
+    renderHome();
+  };
+
+  // ---------------- Roadmap Builder ----------------
+  window.openRoadmapBuilder = function() {
+    document.getElementById("roadmapTitle").value="";
+    document.getElementById("playlistSelector").innerHTML = playlists
+      .map(p=>`<li draggable="true" data-id="${p.id}">
+        <input type="checkbox" class="playlist-check" data-id="${p.id}"> ${escapeHtml(p.title)} (${escapeHtml(p.channel||'')})
+      </li>`).join("");
+    document.getElementById("roadmapBuilder").style.display="flex";
+    enableDragDrop();
+    document.getElementById("saveRoadmapBtn").onclick=saveRoadmap;
+  };
+
+  window.closeRoadmapBuilder = function(){document.getElementById("roadmapBuilder").style.display="none";};
+
+  window.saveRoadmap = async function() {
+    const title=document.getElementById("roadmapTitle").value.trim();
+    let selected=[...document.querySelectorAll('.playlist-check:checked')].map(cb=>cb.dataset.id);
+    if(!title||!selected.length)return alert("Enter a name and select playlists/videos");
+    roadmaps.push({id:Date.now().toString(),title,playlistOrder:selected,completed:[]});
+    await saveUserData();
+    closeRoadmapBuilder();
+    renderHome();
+  };
+
+  function enableDragDrop(){
+    const list=document.querySelector(".draggable-list");
+    if(!list) return;
+    let dragEl=null;
+    list.querySelectorAll("li").forEach(li=>{
+      li.addEventListener("dragstart",()=>{dragEl=li;li.classList.add("dragging");});
+      li.addEventListener("dragend",()=>{dragEl=null;li.classList.remove("dragging");});
+      li.addEventListener("dragover",e=>{e.preventDefault();if(dragEl&&dragEl!==li){list.insertBefore(dragEl,li.nextSibling);}});
+    });
+  }
+
+  window.openAddToRoadmapBuilder = function() {
+    if (!currentRoadmap) return alert("No roadmap selected");
+    document.getElementById("roadmapTitle").value=currentRoadmap.title;
+    document.getElementById("playlistSelector").innerHTML=playlists
+      .map(p=>{
+        let checked=currentRoadmap.playlistOrder.includes(p.id)?"checked":"";
+        return `<li draggable="true" data-id="${p.id}">
+          <input type="checkbox" class="playlist-check" data-id="${p.id}" ${checked}> ${escapeHtml(p.title)} (${escapeHtml(p.channel||'')})
+        </li>`;
+      }).join("");
+    document.getElementById("roadmapBuilder").style.display="flex";
+    enableDragDrop();
+    document.getElementById("saveRoadmapBtn").onclick=saveUpdatedRoadmap;
+  };
+
+  window.saveUpdatedRoadmap = async function(){
+    let selected=[...document.querySelectorAll('.playlist-check:checked')].map(cb=>cb.dataset.id);
+    if(!selected.length) return alert("Select at least one playlist/video");
+    currentRoadmap.playlistOrder=selected;
+    await saveUserData();
+    closeRoadmapBuilder();
+    renderHome();
+    openRoadmap(roadmaps.indexOf(currentRoadmap));
+  };
+
+  // ---------------- Roadmap Page ----------------
+  window.openRoadmap = function(idx){
+    currentRoadmap = roadmaps[idx];
+    document.getElementById("home").style.display="none";
+    document.getElementById("course").style.display="none";
+    document.getElementById("roadmapPage").style.display="block";
+    document.getElementById("roadmapTitleDisplay").innerText=currentRoadmap.title;
+
+    const path=document.getElementById("piratePath"),len=path.getTotalLength();
+    document.querySelectorAll(".roadmap-card").forEach(el=>el.remove());
+    const mapInner = document.querySelector(".map-inner");
+
+    currentRoadmap.playlistOrder.forEach((pid,i)=>{
+      let p=playlists.find(pl=>pl.id===pid);if(!p) return;
+      const point=path.getPointAtLength((i+1)*len/(currentRoadmap.playlistOrder.length+2));
+      const div=document.createElement("div");
+      div.className="roadmap-card";
+      if(currentRoadmap.completed.includes(pid))div.classList.add("completed-card");
+      if(i===0)div.classList.add("current-card");
+      div.style.left=point.x+"px";div.style.top=point.y+"px";
+      div.innerHTML=`<img src="${p.thumbnail}" alt="thumb"><div class="content"><h4>${escapeHtml(p.title)}</h4><p>${escapeHtml(p.channel||'')}</p>
+        <div class="progress-bar"><div class="progress" style="width:${calcProgress(p)}%"></div></div></div>`;
+      div.onclick=()=>{openCourse(playlists.indexOf(p));};
+      mapInner.appendChild(div);
+    });
+
+    // --- Golden Chest ---
+    const oldChest = document.getElementById("treasureChest");
+    if(oldChest) oldChest.remove();
+    const chestPoint = path.getPointAtLength(len-20);
+    const chest = document.createElement("div");
+    chest.id = "treasureChest";
+
+    const allDone = currentRoadmap.playlistOrder.every(pid => currentRoadmap.completed.includes(pid));
+    chest.className = allDone ? "chest unlocked" : "chest locked";
+
+    chest.style.left = chestPoint.x+"px";
+    chest.style.top = chestPoint.y+"px";
+    mapInner.appendChild(chest);
+  };
+
+  // ---------------- Course Page ----------------
+  window.openCourse = function(idx){
+    currentPlaylist=playlists[idx];
+    if(!currentPlaylist) return alert("Playlist not found");
+    document.getElementById("home").style.display="none";
+    document.getElementById("roadmapPage").style.display="none";
+    document.getElementById("course").style.display="flex";
+    document.getElementById("courseTitle").innerText=currentPlaylist.title;
+    // handle single video or playlist
+    const firstVideoId = currentPlaylist.videos && currentPlaylist.videos.length ? currentPlaylist.videos[0].videoId : currentPlaylist.videoId;
+    document.getElementById("player").src=`https://www.youtube.com/embed/${firstVideoId}?autoplay=1`;
+    const list=document.getElementById("videoList"); list.innerHTML="";
+    (currentPlaylist.videos || []).forEach((v,i)=>{
+      let li=document.createElement("li");
+      li.style.cursor="pointer";
+      li.style.display="flex";
+      li.style.alignItems="center";
+      li.style.gap="10px";
+      li.style.background="#f9f9ff";
+      li.style.padding="8px 10px";
+      li.style.borderRadius="8px";
+      li.style.marginBottom="10px";
+
+      let checkbox=document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.checked = currentPlaylist.completed && currentPlaylist.completed.includes(v.videoId);
+      checkbox.onchange = async () => {
+        if (checkbox.checked) {
+          if (!currentPlaylist.completed) currentPlaylist.completed = [];
+          if (!currentPlaylist.completed.includes(v.videoId)) currentPlaylist.completed.push(v.videoId);
+        } else {
+          currentPlaylist.completed = (currentPlaylist.completed || []).filter(id => id !== v.videoId);
+        }
+        // Update any roadmaps that reference this playlist: mark playlist as completed/uncompleted
+        roadmaps.forEach(r => {
+          const p = playlists.find(pl => pl.id === currentPlaylist.id);
+          if (!p) return;
+          const allVideosDone = p.videos && p.videos.length && p.completed && p.completed.length === p.videos.length;
+          if (allVideosDone) {
+            if (!r.completed.includes(p.id) && r.playlistOrder.includes(p.id)) r.completed.push(p.id);
+          } else {
+            r.completed = r.completed.filter(pid => pid !== p.id);
+          }
+        });
+        await saveUserData();
+        renderHome();
+      };
+
+      let titleSpan=document.createElement("span");
+      titleSpan.innerHTML=`<b>Lecture ${i+1}:</b> ${escapeHtml(v.title)}`;
+      titleSpan.onclick = () => { document.getElementById("player").src = `https://www.youtube.com/embed/${v.videoId}?autoplay=1`; };
+
+      li.appendChild(checkbox);
+      li.appendChild(titleSpan);
+      list.appendChild(li);
+    });
+  };
+
+  // ---------------- Navigation ----------------
+  window.goHome = function(){
+    document.getElementById("home").style.display="block";
+    document.getElementById("roadmapPage").style.display="none";
+    document.getElementById("course").style.display="none";
+    renderHome();
+  };
+
+  // Helper: remove currentRoadmap
+  window.removeCurrentRoadmap = function(){
+    if(!currentRoadmap) return;
+    roadmaps = roadmaps.filter(r => r !== currentRoadmap);
+    saveUserData();
+    goHome();
+  };
+
+  // ---------------- To-Do Feature ----------------
+  window.openTodo = function() {
+    document.getElementById("todoSidebar").classList.add("open");
+  };
+
+  window.closeTodo = function() {
+    document.getElementById("todoSidebar").classList.remove("open");
+  };
+
+  window.addTodo = async function(e) {
+    if (e && e.preventDefault) e.preventDefault();
+    const input = document.getElementById("todoInput");
+    const text = input.value.trim();
+    if (!text) return;
+    todos.push({ id: Date.now().toString(), text, done: false });
+    input.value = "";
+    await saveUserData();
+    renderTodos();
+  };
+
+  window.toggleTodo = async function(id) {
+    const todo = todos.find(t => t.id === id);
+    if (todo) {
+      todo.done = !todo.done;
+      await saveUserData();
+      renderTodos();
+    }
+  };
+
+  window.deleteTodo = async function(id) {
+    todos = todos.filter(t => t.id !== id);
+    await saveUserData();
+    renderTodos();
+  };
+
+  window.renderTodos = function() {
+    const list = document.getElementById("todoList");
+    if (!list) return;
+    list.innerHTML = "";
+    todos.forEach(t => {
+      const li = document.createElement("li");
+      if (t.done) li.classList.add("completed");
+      li.innerHTML = `
+        <input type="checkbox" ${t.done ? "checked" : ""} onchange="toggleTodo('${t.id}')">
+        <span>${escapeHtml(t.text)}</span>
+        <button onclick="deleteTodo('${t.id}')">🗑</button>
+      `;
+      list.appendChild(li);
+    });
+  };
+
+</script>
+
+<!-- Styles -->
+<style>
+  body { font-family: Arial, sans-serif; margin: 0; background: #f4f6f9; }
+  header { background: #6200ea; color: white; padding: 15px; text-align: center; font-size: 22px; font-weight: bold; display:none; }
+  button { padding: 10px 14px; border: none; border-radius: 6px; background: #6200ea; color: white; cursor: pointer; font-weight: bold; }
+  button:hover { background: #4b00b5; }
+  #home { display:block; padding:20px; }
+  .playlist-form { margin-bottom: 20px; display: flex; gap: 10px; }
+  input { flex: 1; padding: 10px; border: 1px solid #ccc; border-radius: 6px; }
+  .card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 20px; }
+  .card { background: white; border-radius: 12px; overflow: hidden; display: flex; flex-direction: column; min-height: 180px; position: relative; transition: transform .3s; }
+  .card img { width: 100%; height: 140px; object-fit: cover; display: block; }
+  .card-content { padding: 12px; flex:1; display:flex; flex-direction:column; }
+  .progress-bar { background: #eee; border-radius: 10px; height: 12px; margin-top: auto; overflow: hidden; }
+  .progress { background: linear-gradient(90deg,#6200ea,#8e24aa); height: 100%; transition: width 0.5s; }
+  .progress-text { font-size: 14px; margin-top: 6px; color: #555; }
+  .remove-btn { position: absolute; top: 8px; right: 8px; background: #ff5252; border: none; color: white; border-radius: 6px; padding: 4px 8px; cursor: pointer; font-size: 12px; }
+  .remove-btn:hover { background: #e03e3e; }
+
+  /* Roadmap Cards (Home Page) */
+  .card.roadmap {
+    border-radius: 14px;
+    overflow: hidden;
+    background: linear-gradient(180deg, #faf7ff 0%, #ffffff 100%);
+    box-shadow: 0 6px 18px rgba(98,0,234,0.15);
+    transition: transform 0.3s, box-shadow 0.3s;
+    position: relative;
+  }
+
+  .chest {
+  position: absolute;
+  width: 100px;
+  height: 100px;
+  transform: translate(-50%, -50%);
+  background-size: cover;
+  background-repeat: no-repeat;
+}
+
+/* Locked chest */
+.chest.locked {
+  background-image: url('https://i.imgur.com/9Gzp7U5.png'); /* closed chest */
+  opacity: 0.6;
+}
+
+/* Unlocked chest */
+.chest.unlocked {
+  background-image: url('https://i.imgur.com/6XKQZ5u.png'); /* open chest */
+  opacity: 1;
+  animation: bounce 1s infinite;
+}
+
+/* Bounce animation */
+@keyframes bounce {
+  0%, 100% { transform: translate(-50%, -50%) scale(1); }
+  50% { transform: translate(-50%, -55%) scale(1.1); }
+}
+
+  .card.roadmap .card-header {
+    background: linear-gradient(90deg, #6200ea, #9c27b0);
+    color: white;
+    padding: 12px;
+    font-size: 16px;
+    font-weight: bold;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  /* Modal */
+  #roadmapBuilder {
+    display:none;
+    position:fixed;
+    top:0; left:0;
+    width:100%; height:100%;
+    background:rgba(0,0,0,0.6);
+    align-items:center; justify-content:center;
+    z-index: 9999;
+  }
+  #roadmapBuilder .modal { background:white; padding:20px; border-radius:12px; width:420px; max-height:80%; overflow:auto; }
+  #roadmapBuilder h3 { margin-top:0; color:#6200ea; }
+
+  .draggable-list { list-style:none; padding:0; margin:0; }
+  .draggable-list li { padding:8px; border:1px solid #ccc; border-radius:6px; margin-bottom:6px; cursor:grab; background:#f9f9f9; }
+
+  /* Roadmap Page */
+  #roadmapPage { display:none; padding:20px; }
+  .map-container {
+    position: relative; width: 100%; height: 400px;
+    overflow-x: auto; overflow-y: hidden;
+    background: linear-gradient(to right,#f9edcc,#e2cba3);
+    border: 3px solid #4b2e05; border-radius: 15px;
+    white-space: nowrap; margin-bottom: 10px;
+  }
+  .map-inner { position: relative; width: 1800px; height: 100%; }
+  .map-container svg { position: absolute; top:0; left:0; width: 2000px; height: 100%; }
+
+  .roadmap-card {
+    position: absolute; width: 160px; background: white;
+    border-radius: 12px; box-shadow: 0 4px 12px rgba(0,0,0,0.15);
+    overflow: hidden; cursor: pointer;
+    transform: translate(-50%, -50%);
+    transition: transform 0.3s;
+  }
+  .roadmap-card img { width: 100%; height: 100px; object-fit: cover; }
+  .roadmap-card .content { padding: 8px; }
+  .roadmap-card h4 { margin: 0 0 4px; font-size: 14px; color: #333; }
+  .roadmap-card p { margin: 0 0 6px; font-size: 12px; color: #777; }
+  .roadmap-card .progress-bar { height: 8px; }
+  .completed-card { border: 2px solid #00c853; }
+  .current-card { border: 2px solid #6200ea; }
+
+  /* Course Page */
+  #course { display:none; padding:20px; flex-direction: row; gap:20px; }
+  .video-section { flex:3; }
+  .video-section iframe { width:100%; height:500px; border-radius:10px; }
+  .lecture-list { flex:1; background:white; border-radius:12px; padding:15px; box-shadow:0 6px 16px rgba(0,0,0,0.1); max-height:500px; overflow-y:auto; }
+  .lecture-list h3 { margin:0 0 12px; font-size:20px; color:#6200ea; }
+
+  /* To-Do Styles */
+  #openTodoBtn {
+    position: fixed;
+    bottom: 20px;
+    right: 20px;
+    background: #6200ea;
+    color: white;
+    border: none;
+    border-radius: 50%;
+    width: 60px;
+    height: 60px;
+    font-size: 24px;
+    cursor: pointer;
+    box-shadow: 0 4px 12px rgba(0,0,0,0.2);
+    z-index: 1000;
+  }
+  #openTodoBtn:hover { background: #4b00b5; }
+
+  .todo-sidebar {
+    position: fixed;
+    top: 0;
+    right: -350px;
+    width: 320px;
+    height: 100%;
+    background: white;
+    box-shadow: -4px 0 12px rgba(0,0,0,0.2);
+    transition: right 0.3s ease;
+    z-index: 2000;
+    display: flex;
+    flex-direction: column;
+    padding: 15px;
+  }
+  .todo-sidebar.open { right: 0; }
+
+  .todo-header { display: flex; justify-content: space-between; align-items: center; }
+  .todo-header h3 { margin: 0; color: #6200ea; }
+
+  .close-btn {
+    background: #ff5252;
+    border: none;
+    color: white;
+    padding: 6px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+  }
+  .close-btn:hover { background: #e03e3e; }
+
+  .todo-form { display: flex; margin: 15px 0; gap: 8px; }
+  .todo-form input {
+    flex: 1; padding: 8px; border-radius: 6px; border: 1px solid #ccc;
+  }
+  .todo-form button {
+    background: #6200ea; border: none; color: white; border-radius: 6px; padding: 8px 12px; cursor: pointer;
+  }
+  .todo-form button:hover { background: #4b00b5; }
+
+  .todo-list { list-style: none; padding: 0; margin: 0; flex: 1; overflow-y: auto; }
+  .todo-list li { display: flex; align-items: center; padding: 8px; border-bottom: 1px solid #eee; gap: 8px; }
+  .todo-list li.completed span { text-decoration: line-through; color: gray; }
+  .todo-list button { margin-left: auto; background: #ff5252; border: none; color: white; border-radius: 6px; padding: 4px 8px; cursor: pointer; font-size: 12px; }
+  .todo-list button:hover { background: #e03e3e; }
+</style>
+</head>
+<body>
+
+<!-- Login/Register Page -->
+<div id="loginPage" style="display:flex; flex-direction:column; align-items:center; justify-content:center; height:100vh; background:#f4f6f9;">
+  <div style="background:white; padding:30px; border-radius:12px; box-shadow:0 6px 20px rgba(0,0,0,0.2); width:360px; text-align:center;">
+    <h2 style="color:#6200ea; margin-bottom:20px;">Login</h2>
+    <button onclick="googleLogin()" style="background:#db4437;">Sign in with Google</button>
+    <p id="loginMsg" style="color:red; margin-top:10px; display:none;"></p>
+  </div>
+</div>
+
+<header>
+  YouTube Course Tracker
+  <button onclick="logout()" style="float:right; background:#ff5252; margin-left:10px;">Logout</button>
+</header>
+
+<!-- Home -->
+<div id="home">
+  <form class="playlist-form" onsubmit="addPlaylist(event)">
+    <input type="text" id="playlistUrl" placeholder="Enter YouTube Playlist Link or Video Link/ID" required>
+    <button type="submit">Add</button>
+  </form>
+
+  <button onclick="openRoadmapBuilder()">➕ Create Roadmap</button>
+
+  <h2 style="margin-top:16px;">Your Playlists & Videos</h2>
+  <div class="card-grid" id="playlistCards"></div>
+
+  <h2 style="margin-top:20px;">Your Roadmaps</h2>
+  <div class="card-grid" id="roadmapCards"></div>
+</div>
+
+<!-- Roadmap Modal -->
+<div id="roadmapBuilder">
+  <div class="modal">
+    <h3>Create / Update Roadmap</h3>
+    <input type="text" id="roadmapTitle" placeholder="Roadmap Name" style="width:100%; padding:10px; margin-bottom:15px;">
+    <h4>Select & Order Playlists/Videos:</h4>
+    <ul id="playlistSelector" class="draggable-list"></ul>
+    <div style="margin-top:15px; text-align:right;">
+      <button id="saveRoadmapBtn">Save</button>
+      <button onclick="closeRoadmapBuilder()" style="background:#ff5252;">Cancel</button>
+    </div>
+  </div>
+</div>
+
+<!-- Roadmap Page -->
+<div id="roadmapPage">
+  <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+    <button class="back-btn" onclick="goHome()">⬅ Back</button>
+    <div>
+      <button onclick="openAddToRoadmapBuilder()" style="margin-right:10px;">➕ Add</button>
+      <button onclick="removeCurrentRoadmap()" style="background:#ff5252;">🗑 Remove Roadmap</button>
+    </div>
+  </div>
+
+  <h2 id="roadmapTitleDisplay" style="margin-bottom:15px; color:#6200ea;"></h2>
+
+  <div class="map-container">
+    <div class="map-inner">
+      <svg viewBox="0 0 2000 400">
+        <path id="piratePath" d="M 50 350 Q 400 250, 600 300 T 1000 250 Q 1400 150, 1800 80"
+              fill="none" stroke="brown" stroke-width="4" stroke-dasharray="10,10"/>
+      </svg>
+    </div>
+  </div>
+
+  <p style="text-align:center; color:#555;">Scroll horizontally to view the roadmap →</p>
+</div>
+
+<!-- Course Page -->
+<div id="course">
+  <div class="video-section">
+    <button class="back-btn" onclick="goHome()">⬅ Back</button>
+    <h2 id="courseTitle"></h2>
+    <iframe id="player" src="" allowfullscreen></iframe>
+  </div>
+  <div class="lecture-list">
+    <h3>Lectures</h3>
+    <ul id="videoList"></ul>
+  </div>
+</div>
+
+<!-- To-Do Sidebar -->
+<div id="todoSidebar" class="todo-sidebar">
+  <div class="todo-header">
+    <h3>📝 To-Do List</h3>
+    <button onclick="closeTodo()" class="close-btn">✖</button>
+  </div>
+  <form onsubmit="addTodo(event)" class="todo-form">
+    <input type="text" id="todoInput" placeholder="Add a new task..." required>
+    <button type="submit">Add</button>
+  </form>
+  <ul id="todoList" class="todo-list"></ul>
+</div>
+
+<!-- Floating Button -->
+<button id="openTodoBtn" onclick="openTodo()">📝</button>
+
+<script>
+  // removeCurrentRoadmap helper (calls saveUserData defined in module scope)
+  function removeCurrentRoadmap(){
+    if(!currentRoadmap) return;
+    // currentRoadmap variable exists in module scope; call saveUserData via window if defined
+    if (typeof window !== 'undefined') {
+      // In most browsers this will call the module-scoped function through global if it was exposed.
+    }
+    // We'll simply reload home and let the module-level function persist (saveUserData is available there).
+    // This inline helper intentionally minimal because the real saveUserData is inside module script.
+    alert('If removal does not persist, please click Save/perform an action to persist.'); 
+    location.reload();
+  }
+</script>
+</body>
+</html>
